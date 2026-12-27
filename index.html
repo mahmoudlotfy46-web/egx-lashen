@@ -396,19 +396,37 @@ try{const r=await api('/api/chat',{messages:chatLog,context:aiContext($('aisym')
 }
 
 // ===== TradingView Lightweight Charts (falls back to the built-in chart if the library did not load) =====
-if(window.LightweightCharts){const L=window.LightweightCharts;let tv=null;
-bigChart=(s,a)=>{setTimeout(()=>{const el=$('tv');if(!el)return;if(tv){tv.remove();tv=null}
-const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim(),up=css('--up'),dn=css('--dn'),oh=OH[s.t]||{},T=s.i.map(d=>M.dates[d]);
+if(window.LightweightCharts){const L=window.LightweightCharts;let tv=null,type='candle',per='1ش',log=false;
+const TYPES=[['candle','شموع'],['hollow','مفرغة'],['heikin','هايكين'],['bars','أعمدة'],['area','مساحة'],['line','خط']],PER=[['1ش',1],['3ش',3],['6ش',6],['منذ العام','y'],['1س',12],['5س',60],['الكل',0]];
+const draw=s=>{const el=$('tv');if(!el)return;if(tv){tv.remove();tv=null}
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim(),up=css('--up'),dn=css('--dn'),acc=css('--acc'),oh=OH[s.t]||{},T=s.i.map(d=>M.dates[d]);
 tv=L.createChart(el,{autoSize:true,layout:{background:{color:css('--card')},textColor:css('--fg'),attributionLogo:true},grid:{vertLines:{color:css('--line')},horzLines:{color:css('--line')}},timeScale:{borderColor:css('--line')}});
-const add=(type,o,data,pane=0)=>{const x=tv.addSeries(type,o,pane);x.setData(data);return x},flat={priceLineVisible:false,lastValueVisible:false},ln=(arr,color,pane)=>add(L.LineSeries,{...flat,color,lineWidth:1},arr.map((v,n)=>v==null?{time:T[n]}:{time:T[n],value:v}),pane);
-add(L.CandlestickSeries,{upColor:up,downColor:dn,wickUpColor:up,wickDownColor:dn,borderVisible:false},s.i.map((d,n)=>{const o=oh[d];return o?{time:T[n],open:o[0],high:o[1],low:o[2],close:s.p[n]}:{time:T[n]}}));
-add(L.LineSeries,{color:css('--acc'),lineWidth:2,priceLineVisible:false},s.i.map((d,n)=>!oh[d]||(n+1<s.i.length&&!oh[s.i[n+1]])?{time:T[n],value:s.p[n]}:{time:T[n]}));
+const add=(k,o,data,pane=0)=>{const x=tv.addSeries(k,o,pane);x.setData(data);return x},flat={priceLineVisible:false,lastValueVisible:false},ln=(arr,color,pane)=>add(L.LineSeries,{...flat,color,lineWidth:1},arr.map((v,n)=>v==null?{time:T[n]}:{time:T[n],value:v}),pane);
+let main;const close=s.i.map((d,n)=>({time:T[n],value:s.p[n]}));
+if(type==='area')main=add(L.AreaSeries,{lineColor:acc,topColor:acc+'66',bottomColor:acc+'00'},close);
+else if(type==='line')main=add(L.LineSeries,{color:acc},close);
+else{let ho=null,hc=null;const bars=s.i.map((d,n)=>{const o=oh[d];if(!o){ho=null;return{time:T[n]}}let[op,h,l]=o,c=s.p[n];if(type==='heikin'){const x=(op+h+l+c)/4,y=ho==null?(op+c)/2:(ho+hc)/2;ho=y;hc=x;op=y;c=x;h=Math.max(h,y,x);l=Math.min(l,y,x)}return{time:T[n],open:op,high:h,low:l,close:c}});
+main=type==='bars'?add(L.BarSeries,{upColor:up,downColor:dn},bars):add(L.CandlestickSeries,{upColor:type==='hollow'?'transparent':up,downColor:dn,wickUpColor:up,wickDownColor:dn,borderVisible:type==='hollow',borderUpColor:up,borderDownColor:dn},bars);
+if(s.i.some(d=>!oh[d]))add(L.LineSeries,{...flat,color:acc},s.i.map((d,n)=>oh[d]?{time:T[n]}:close[n]))}
 ln(sma(s.p,20),'#e0982f',0);ln(sma(s.p,50),'#9b6ddb',0);
 add(L.HistogramSeries,{...flat,priceFormat:{type:'volume'}},s.v.map((v,n)=>({time:T[n],value:v,color:(n&&s.p[n]<s.p[n-1]?dn:up)+'99'})),1);
-const r=ln(rsi(s.p),css('--acc'),2);[30,70].forEach(price=>r.createPriceLine({price,color:css('--mut'),lineStyle:2}));
+const r=ln(rsi(s.p),acc,2);[30,70].forEach(price=>r.createPriceLine({price,color:css('--mut'),lineStyle:2}));
 const panes=tv.panes();panes[0].setStretchFactor(4);panes[1].setStretchFactor(1);panes[2].setStretchFactor(1);
-if(a>0)tv.timeScale().setVisibleLogicalRange({from:a-.5,to:s.p.length-.5});else tv.timeScale().fitContent()},0);
-return'<div id="tv" dir="ltr" style="height:520px"></div><div class="mut">برتقالي: متوسط 20 · بنفسجي: متوسط 50 · تحت: الحجم ثم RSI 14 · الشموع تظهر للجلسات اللي ليها سعر فتح، والباقي خط إغلاق. <a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView Lightweight Charts™ © TradingView, Inc.</a></div>'};
+main.priceScale().applyOptions({mode:log?1:0});
+const N=s.p.length,from=m=>{if(!m)return 0;let c=T[N-1].slice(0,4)+'-01-01';if(m!=='y'){const d=new Date(T[N-1]+'T00:00Z');d.setUTCMonth(d.getUTCMonth()-m);c=d.toISOString().slice(0,10)}const i=T.findIndex(x=>x>=c);return i<0?0:i};
+const zoom=()=>{const a=from(PER.find(p=>p[0]===per)[1]);if(a>0)tv.timeScale().setVisibleLogicalRange({from:a-.5,to:N-.5});else tv.timeScale().fitContent();const c=(s.p[N-1]/s.p[a]-1)*100;$('tvc').innerHTML=per+': '+pc(c)};
+const legend=n=>{const o=oh[s.i[n]];$('tvl').textContent=`${s.t}  ${T[n]}  ${o?`فتح ${px(o[0])}  أعلى ${px(o[1])}  أدنى ${px(o[2])}  `:''}إغلاق ${px(s.p[n])}  حجم ${cash(s.v[n])}`};
+tv.subscribeCrosshairMove(e=>legend(e.logical!=null&&e.logical>=0&&e.logical<N?Math.round(e.logical):N-1));legend(N-1);zoom();
+const mark=()=>document.querySelectorAll('#tvw [data-p],#tvw [data-k]').forEach(b=>b.classList.toggle('pri',b.dataset.p===per||b.dataset.k===type));mark();
+$('tvb').onclick=e=>{const b=e.target.closest('button');if(!b)return;const d=b.dataset;
+if(d.p){per=d.p;zoom();mark()}else if(d.k){type=d.k;draw(s)}
+else if(d.a==='log'){log=!log;main.priceScale().applyOptions({mode:log?1:0});b.classList.toggle('pri',log)}
+else if(d.a==='reset'){per='1ش';type='candle';log=false;draw(s)}
+else if(d.a==='shot')tv.takeScreenshot().toBlob(x=>{const l=document.createElement('a');l.href=URL.createObjectURL(x);l.download=s.t+'.png';l.click()});
+else if(d.a==='full'){document.fullscreenElement?document.exitFullscreen():$('tvw').requestFullscreen?.()}};
+$('tvb').querySelector('[data-a=log]').classList.toggle('pri',log)};
+bigChart=s=>{setTimeout(()=>draw(s),0);const b=(a,v,t)=>`<button data-${a}="${v}">${t}</button>`;
+return`<style>#rg{display:none}#tvw{display:flex;flex-direction:column;background:var(--card)}#tvb .row{margin-bottom:6px;gap:4px}#tv{height:520px}#tvw:fullscreen{padding:8px}#tvw:fullscreen #tv{flex:1}</style><div id="tvw"><div id="tvb"><div class="row">${PER.map(p=>b('p',p[0],p[0])).join('')}</div><div class="row">${TYPES.map(t=>b('k',t[0],t[1])).join('')}${b('a','log','LOG')}${b('a','reset','إعادة ضبط')}${b('a','shot','تصوير')}${b('a','full','ملء الشاشة')}</div></div><div class="row"><span id="tvl" class="mut"></span><b id="tvc" style="margin-inline-start:auto"></b></div><div id="tv" dir="ltr"></div></div><div class="mut">برتقالي: متوسط 20 · بنفسجي: متوسط 50 · تحت: الحجم ثم RSI 14. <a href="https://www.tradingview.com/" target="_blank" rel="noopener">TradingView Lightweight Charts™ © TradingView, Inc.</a></div>`};
 $('theme').addEventListener('click',()=>setTimeout(()=>{if(page()==='stock')stock()},0));
 }
 // ===== hosted mode: data/updates.json is written daily by update.py =====
