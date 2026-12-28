@@ -372,7 +372,6 @@ def main():
     store.setdefault("pending", {})  # أيام محتاجة مراجعة: {السهم: {اليوم: المصدر}}
     base = base_series()
     events = read_events()
-    before = json.dumps(store["bars"], sort_keys=True)
     error = ""
     try:
         asyncio.run(run(store, base, events))
@@ -395,9 +394,13 @@ def main():
                      "error": error, "egx0": egx0, "yahoo": yahoo, "egx0_dividends": egx0_dividends(events)}
     EVENTS.write_text(json.dumps(events, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     STORE.write_text(json.dumps(store, separators=(",", ":")), encoding="utf-8")
-    print(store["meta"])
-    # نفشل التشغيل بس لو مفيش ولا حاجة جديدة، عشان اللي اتحمل ما يضيعش
-    if len(missing) > len(base) / 2 and json.dumps(store["bars"], sort_keys=True) == before:
+    meta = store["meta"]
+    print("updated", meta["updated"], "/", meta["total"], "| missing", meta["failed"], "| latest", latest)
+    print("egx  :", error or "connected")
+    print("egx0 :", {k: (v[:10] if isinstance(v, list) else v) for k, v in egx0.items()})
+    print("yahoo:", {k: (v[:10] if isinstance(v, list) else v) for k, v in yahoo.items()})
+    # نفشل التشغيل بس لو مفيش أي سهم محدث، عشان اللي اتحمل قبل كده يتحفظ ويظهر
+    if not meta["updated"]:
         sys.exit(1)
 
 
