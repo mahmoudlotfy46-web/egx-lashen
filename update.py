@@ -1,5 +1,5 @@
 """يجيب جلسات البورصة الناقصة من سيرفر egx MCP ويحفظها في data/updates.json"""
-import asyncio, json, os, sys
+import asyncio, csv, json, os, re, sys, urllib.request
 from datetime import datetime
 from pathlib import Path
 from zoneinfo import ZoneInfo
@@ -64,38 +64,154 @@ async def history(session, ticker, start):
             return bars
 
 
-async def run(store, base):
+LIMIT = 90  # أقل من حد السيرفر (حوالي 100 طلب في اليوم)
+EVENTS = ROOT / "data" / "events.json"
+EGX0 = "https://egx0.com/api/data/csv?action=dataset&target=EGX"
+
+
+def read_events():
+    if EVENTS.exists():
+        return json.loads(EVENTS.read_text(encoding="utf-8"))
+    return {"checked": {}, "dividends": [], "actions": {}}
+
+
+async def call(session, used, name, args):
+    used[0] += 1
+    result = await asyncio.wait_for(session.call_tool(name, args), 60)
+    text = result.content[0].text
+    if result.isError:
+        raise RuntimeError(text[:200])
+    return json.loads(text)["data"]
+
+
+async def run(store, base, events):
     from mcp import ClientSession
     from mcp.client.streamable_http import streamablehttp_client
 
     token = os.getenv("EGX_TOKEN")
     headers = {"Authorization": f"Bearer {token}"} if token else {}
-    failed, streak = [], 0
+    used, failed, names = [0], [], list(base)
     async with streamablehttp_client(URL, headers=headers) as (read, write, _):
         async with ClientSession(read, write) as session:
             await session.initialize()
-            for n, (ticker, closes) in enumerate(base.items()):
-                last = max([*closes, *store["bars"].get(ticker, {})])
+            known = {t: {**base[t], **{d: b[3] for d, b in store["bars"].get(t, {}).items()}} for t in names}
+            dates = sorted({d for k in known.values() for d in k})
+            gaps = []
+            # 1) أسعار كل الأسهم: 20 في الطلب، حوالي 13 طلب
+            for i in range(0, len(names), 20):
+                batch = names[i:i + 20]
                 try:
-                    merge(store, ticker, closes, await history(session, ticker, last))
-                    streak = 0
+                    quotes = (await call(session, used, "get_quotes", {"symbols": batch}))["quotes"]
                 except Exception as error:
-                    print(ticker, error)
-                    failed.append(ticker)
-                    streak += 1
-                    if streak >= 10:  # المصدر واقف أو وصلنا للحد
-                        failed += list(base)[n + 1:]
-                        break
+                    print(batch[0], error)
+                    failed += batch
+                    continue
+                got = {q["ticker"]: q for q in quotes}
+                for t in batch:
+                    q = got.get(t)
+                    if not q or not q.get("tradeDate"):
+                        failed.append(t)
+                        continue
+                    day, last = q["tradeDate"], max(known[t])
+                    if day <= last and day not in store["bars"].get(t, {}):
+                        continue
+                    before = [d for d in dates if d < day]
+                    factor = store["adj"].get(t, 1)
+                    prev = known[t][last] * (1 if last in store["bars"].get(t, {}) else factor)
+                    if day > last and (abs((q.get("prevClose") or prev) / prev - 1) > 0.005 or (before and last < before[-1])):
+                        gaps.append((last, t))  # جلسات ناقصة أو تعديل سعر: محتاج التاريخ
+                        continue
+                    ohlc = [q.get(k) for k in ("open", "high", "low", "price")]
+                    done = day < TODAY or (day == TODAY and NOW.hour >= 15)
+                    if done and all(x and x > 0 for x in ohlc):
+                        store["bars"].setdefault(t, {})[day] = ohlc + [q.get("volume") or 0]
+            # 2) التوزيعات لكل الشركات بطلب واحد (والقديمة من egx0 بتفضل محفوظة)
+            try:
+                items = (await call(session, used, "get_dividends",
+                                    {"from": "2022-01-01", "to": f"{NOW.year + 1}-12-31"}))["items"]
+                seen = {(x["ticker"], x["exDate"]) for x in items}
+                events["dividends"] = items + [x for x in events["dividends"] if (x["ticker"], x["exDate"]) not in seen]
+            except Exception as error:
+                print("dividends", error)
+            # 3) التاريخ للأسهم اللي محتاجاه
+            for last, t in sorted(gaps):
+                if used[0] >= LIMIT - 30:
+                    failed.append(t)
+                    continue
+                try:
+                    merge(store, t, base[t], await history(session, t, last))
+                    used[0] += 1
+                except Exception as error:
+                    print(t, error)
+                    failed.append(t)
+            # 4) أحداث الأسهم (تقسيم، مجانية، اكتتاب، تغيير اسم): الأقدم فحصاً الأول
+            for t in sorted(names, key=lambda t: events["checked"].get(t, "")):
+                if used[0] >= LIMIT:
+                    break
+                try:
+                    data = await call(session, used, "get_corporate_actions", {"symbol": t, "from": "2022-01-01"})
+                except Exception as error:
+                    print(t, error)
+                    break
+                events["actions"][t] = data["items"]
+                events["checked"][t] = TODAY
                 await asyncio.sleep(0.5)
+    print("requests", used[0])
     return failed
+
+
+def check_egx0(store, base):
+    """مراجعة أسعار الإغلاق بملف egx0 (طلب واحد). فشله ما يوقفش التحميل."""
+    try:
+        req = urllib.request.Request(EGX0, headers={"User-Agent": "egx-lashen"})
+        text = urllib.request.urlopen(req, timeout=30).read().decode("utf-8-sig")
+        rows = list(csv.reader(text.splitlines()))
+        head = [h.strip().lower() for h in rows[0]]
+        it = next(i for i, h in enumerate(head) if re.search("ticker|symbol|code", h))
+        ip = next(i for i, h in enumerate(head) if re.match("price|close|last", h))
+        other = {r[it].split(".")[0].upper(): float(r[ip]) for r in rows[1:] if r[ip]}
+    except Exception as error:
+        return {"error": f"{type(error).__name__}: {error}"[:200]}
+    diff = [t for t in base if t in other and store["bars"].get(t)
+            and abs(other[t] / store["bars"][t][max(store["bars"][t])][3] - 1) > 0.01]
+    return {"found": sum(t in other for t in base), "different": diff,
+            "new": sorted(set(other) - set(base))}
+
+
+def egx0_dividends(events):
+    """توزيعات egx0 (طلب واحد). الملف بيتحفظ زي ما هو، واللي ناقص من سيرفر egx بيتضاف."""
+    try:
+        req = urllib.request.Request(EGX0.replace("target=EGX", "target=DIVIDENDS_EGX"), headers={"User-Agent": "egx-lashen"})
+        text = urllib.request.urlopen(req, timeout=30).read().decode("utf-8-sig")
+        (ROOT / "data" / "egx0_dividends.csv").write_text(text, encoding="utf-8")
+        rows = list(csv.reader(text.splitlines()))
+        head = [h.strip().lower() for h in rows[0]]
+        col = lambda p: next(i for i, h in enumerate(head) if re.search(p, h))
+        it, idate, iamt = col("ticker|symbol|code"), col(r"ex.?date|^ex|date"), col("amount|dividend|value|cash")
+        have = {(x["ticker"], x["exDate"]) for x in events["dividends"]}
+        added = 0
+        for r in rows[1:]:
+            try:
+                t, day, amount = r[it].split(".")[0].upper(), r[idate][:10], float(r[iamt])
+                datetime.fromisoformat(day)
+            except (ValueError, IndexError):
+                continue
+            if (t, day) not in have:
+                have.add((t, day))
+                events["dividends"].append({"ticker": t, "exDate": day, "amount": amount, "kind": "cash_dividend", "source": "egx0"})
+                added += 1
+        return {"added": added, "columns": head}
+    except Exception as error:
+        return {"error": f"{type(error).__name__}: {error}"[:200]}
 
 
 def main():
     store = json.loads(STORE.read_text(encoding="utf-8"))
     base = base_series()
+    events = read_events()
     error, failed = "", list(base)
     try:
-        failed = asyncio.run(run(store, base))
+        failed = asyncio.run(run(store, base, events))
     except BaseException as e:  # أخطاء الاتصال بتيجي أحياناً كمجموعة
         inner = getattr(e, "exceptions", [e])[0]
         inner = getattr(inner, "exceptions", [inner])[0]
@@ -104,7 +220,9 @@ def main():
     latest = max(max([*c, *store["bars"].get(t, {})]) for t, c in base.items())
     updated = sum(latest in c or latest in store["bars"].get(t, {}) for t, c in base.items())
     store["meta"] = {"run": NOW.isoformat(timespec="minutes"), "latest": latest, "updated": updated,
-                     "total": len(base), "failed": len(failed), "error": error}
+                     "total": len(base), "failed": len(failed), "error": error,
+                     "egx0": check_egx0(store, base), "egx0_dividends": egx0_dividends(events)}
+    EVENTS.write_text(json.dumps(events, ensure_ascii=False, separators=(",", ":")), encoding="utf-8")
     STORE.write_text(json.dumps(store, separators=(",", ":")), encoding="utf-8")
     print(store["meta"])
     if len(failed) > len(base) / 2:
